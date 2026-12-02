@@ -439,7 +439,99 @@ const ADMIN_API_URL = "https://script.google.com/macros/s/AKfycbyxrdkkAAmclfl4RZ
    manager saves and autofills it. */
 let adminToken = sessionStorage.getItem("admin_token") || localStorage.getItem("admin_token") || "";
 
+/* Remember the page the administrator is on, so a browser refresh returns to it
+   instead of jumping back to the Dashboard. */
+const ADMIN_PAGE_KEY = "admin_page";
+
+function saveAdminPage(page) {
+    try { sessionStorage.setItem(ADMIN_PAGE_KEY, page); } catch (e) {}
+    try { localStorage.setItem(ADMIN_PAGE_KEY, page); } catch (e) {}
+}
+
+function savedAdminPage() {
+    let page = "";
+    try { page = sessionStorage.getItem(ADMIN_PAGE_KEY) || localStorage.getItem(ADMIN_PAGE_KEY) || ""; } catch (e) {}
+    return page;
+}
+
+
+/* ---------- DRAFTS: typed text, filters and choices survive a browser refresh ----------
+   Every field inside the portal is saved while the person types (this tab only)
+   and put back after a reload. A form's draft is erased when the form is reset
+   (after a successful submit) and when the person logs out. */
+const DRAFT = (function () {
+    const KEY = "admin_draft";
+    const SKIP = ["password", "file", "hidden", "checkbox", "radio", "button", "submit", "reset"];
+    let data = {};
+    try { data = JSON.parse(sessionStorage.getItem(KEY) || "{}") || {}; } catch (e) {}
+    data.f = data.f || {};
+    data.x = data.x || {};
+
+    function save() { try { sessionStorage.setItem(KEY, JSON.stringify(data)); } catch (e) {} }
+
+    function eligible(el) {
+        if (!el || !el.id || !/^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) return false;
+        if (SKIP.indexOf((el.type || "").toLowerCase()) >= 0 || el.readOnly) return false;
+        return !!el.closest("#adminApp") && !el.closest(".admin-modal");
+    }
+
+    function remember(e) {
+        if (!eligible(e.target)) return;
+        data.f[e.target.id] = e.target.value;
+        save();
+    }
+
+    document.addEventListener("input", remember, true);
+    document.addEventListener("change", remember, true);
+
+    // A reset (after a successful submit) erases that form's draft
+    document.addEventListener("reset", e => {
+        e.target.querySelectorAll("input,select,textarea").forEach(el => { delete data.f[el.id]; });
+        if (e.target.id === "reservationForm") delete data.x.planner;
+        save();
+    }, true);
+
+    function put(el) {
+        const v = data.f[el.id];
+        if (v === undefined || el.value === v) return false;
+        if (el.tagName === "SELECT" && ![...el.options].some(o => o.value === v)) return false;
+        el.value = v;
+        return true;
+    }
+
+    // Dropdowns that are filled later (classrooms, buildings...) get their saved choice back as soon as the options arrive
+    const watched = new WeakSet();
+
+    function watch(el) {
+        if (watched.has(el)) return;
+        watched.add(el);
+        new MutationObserver(() => {
+            if (put(el)) el.dispatchEvent(new Event("change", {bubbles: true}));
+        }).observe(el, {childList: true});
+    }
+
+    return {
+        apply() {
+            Object.keys(data.f).forEach(id => {
+                const el = document.getElementById(id);
+                if (!eligible(el)) return;
+                put(el);
+                if (el.tagName === "SELECT") watch(el);
+            });
+            // selects with no saved value yet still need no watching
+        },
+        getExtra(name) { return data.x[name]; },
+        setExtra(name, value) { data.x[name] = value; save(); },
+        clear() {
+            data = {f: {}, x: {}};
+            try { sessionStorage.removeItem(KEY); } catch (e) {}
+        }
+    };
+})();
+
 function clearAdminSession() {
+    DRAFT.clear();
+    try { sessionStorage.removeItem(ADMIN_PAGE_KEY); localStorage.removeItem(ADMIN_PAGE_KEY); } catch (e) {}
     sessionStorage.removeItem("admin_token");
     localStorage.removeItem("admin_token");
     adminToken = "";
@@ -826,6 +918,7 @@ function adminNavigate(page) {
     const target = A("admin-" + page);
     if (!target) return;
 
+    saveAdminPage(page);
     target.classList.add("active");
 
     const nav = document.querySelector(
@@ -868,6 +961,11 @@ document.addEventListener("click", e => {
 function adminShowApp() {
     A("adminAuth").classList.add("hidden");
     A("adminApp").classList.remove("hidden");
+
+    // after a refresh, go back to the page the administrator was on
+    const page = savedAdminPage();
+    if (page && A("admin-" + page)) adminNavigate(page);
+
     adminLoadAll();
 }
 
@@ -2212,12 +2310,29 @@ function loadReports() {
         completed: 0, upcoming: 0, cancelled: 0, mins: 0
     }));
 
+    // Old reservations can point to a room ID that no longer exists (room deleted
+    // and added again, renumbered IDs). Match them to a current classroom by name
+    // so they get its building and are not listed twice.
+    const byName = new Map();
+    adminRooms.forEach(r => byName.set(String(r.RoomName).trim().toLowerCase(), r.RoomID));
+
     list.forEach(r => {
-        if (!rooms.has(r.RoomID)) rooms.set(r.RoomID, {
-            name: r.RoomName, building: "", active: false,
-            completed: 0, upcoming: 0, cancelled: 0, mins: 0
-        });
-        const row = rooms.get(r.RoomID);
+        let key = r.RoomID;
+
+        if (!rooms.has(key)) {
+            const match = byName.get(String(r.RoomName).trim().toLowerCase());
+
+            if (match !== undefined) {
+                key = match;
+            } else {
+                rooms.set(key, {
+                    name: r.RoomName, building: "Deleted classroom", active: false,
+                    completed: 0, upcoming: 0, cancelled: 0, mins: 0
+                });
+            }
+        }
+
+        const row = rooms.get(key);
         const k = kind(r);
         row[k]++;
         if (k !== "cancelled") row.mins += Math.max(0, minutesOf(r.EndTime) - minutesOf(r.StartTime));
@@ -2316,9 +2431,147 @@ function loadReports() {
     }
 
     A("reportHighlights").innerHTML = findings.map(f => `<li>${f}</li>`).join("");
+
+    // keep the numbers so "Save PDF" prints exactly what is on the screen
+    lastReport = {
+        range, total, count, used, findings,
+        rooms: roomRows,
+        months: monthRows.map(([key, v]) => ({label: monthLabel(key), ...v}))
+    };
 }
 
+let lastReport = null;
+
 A("reportPeriod").addEventListener("change", loadReports);
+
+/* SAVE AS PDF: builds a real PDF file (works on every device, no print dialog) */
+function saveReportPdf() {
+    const lib = window.jspdf && window.jspdf.jsPDF;
+
+    if (!lib) {
+        adminToast("The PDF tool could not load. Check your internet connection and try again.", true);
+        return;
+    }
+
+    loadReports();
+    const r = lastReport;
+    if (!r) return;
+
+    try {
+        const doc = new lib({unit: "pt", format: "a4"});
+        const W = doc.internal.pageSize.getWidth();
+        const M = 40;
+        const green = [18, 61, 44];
+        const plain = html => { const t = document.createElement("div"); t.innerHTML = html; return t.textContent; };
+        const ok = s => String(s == null ? "" : s);
+
+        // header band
+        doc.setFillColor(...green);
+        doc.rect(0, 0, W, 70, "F");
+        doc.setTextColor(255, 255, 255);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(18);
+        doc.text("Classroom Usage Report", M, 34);
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10);
+        doc.text("ClassroomReserve  |  Period: " + (r.range.label === "all time" ? "All time" : r.range.label), M, 52);
+        doc.text("Generated " + new Date().toLocaleString("en-US", {dateStyle: "medium", timeStyle: "short"}), W - M, 52, {align: "right"});
+
+        // summary boxes
+        const boxes = [
+            ["Total", r.total], ["Upcoming", r.count.upcoming],
+            ["Completed", r.count.completed], ["Cancelled", r.count.cancelled]
+        ];
+        const bw = (W - M * 2 - 30) / 4;
+        boxes.forEach((b, i) => {
+            const x = M + i * (bw + 10);
+            doc.setFillColor(230, 246, 236);
+            doc.setDrawColor(169, 223, 192);
+            doc.roundedRect(x, 88, bw, 52, 6, 6, "FD");
+            doc.setTextColor(...green);
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(18);
+            doc.text(String(b[1]), x + bw / 2, 112, {align: "center"});
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(9);
+            doc.text(b[0], x + bw / 2, 128, {align: "center"});
+        });
+
+        let y = 164;
+        const heading = text => {
+            if (y > 740) { doc.addPage(); y = 50; }
+            doc.setTextColor(...green);
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(13);
+            doc.text(text, M, y);
+            y += 8;
+        };
+
+        // key findings
+        heading("Key Findings");
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10);
+        doc.setTextColor(40, 55, 48);
+        y += 10;
+        r.findings.forEach(f => {
+            const lines = doc.splitTextToSize("-  " + plain(f), W - M * 2 - 10);
+            if (y + lines.length * 13 > 790) { doc.addPage(); y = 50; }
+            doc.text(lines, M + 4, y);
+            y += lines.length * 13 + 3;
+        });
+
+        // classroom utilization
+        y += 12;
+        heading("Classroom Utilization");
+        doc.autoTable({
+            startY: y,
+            margin: {left: M, right: M},
+            head: [["Classroom", "Building", "Completed", "Upcoming", "Cancelled", "Hours", "Share"]],
+            body: r.rooms.map(x => {
+                const n = x.completed + x.upcoming;
+                return [ok(x.name), ok(x.building) || "-", x.completed, x.upcoming, x.cancelled,
+                        n ? hoursText(x.mins) : "-", (r.used ? Math.round(n / r.used * 100) : 0) + "%"];
+            }),
+            headStyles: {fillColor: green, textColor: 255},
+            styles: {fontSize: 9, cellPadding: 5},
+            alternateRowStyles: {fillColor: [245, 249, 247]}
+        });
+        y = doc.lastAutoTable.finalY + 26;
+
+        // monthly
+        heading("Monthly Reservations");
+        doc.autoTable({
+            startY: y,
+            margin: {left: M, right: M},
+            head: [["Month", "Completed", "Upcoming", "Cancelled", "Total"]],
+            body: r.months.length
+                ? r.months.map(m => [m.label, m.completed, m.upcoming, m.cancelled, m.completed + m.upcoming + m.cancelled])
+                : [["No reservations in this period.", "", "", "", ""]],
+            headStyles: {fillColor: green, textColor: 255},
+            styles: {fontSize: 9, cellPadding: 5},
+            alternateRowStyles: {fillColor: [245, 249, 247]}
+        });
+
+        // page numbers
+        const pages = doc.internal.getNumberOfPages();
+        for (let i = 1; i <= pages; i++) {
+            doc.setPage(i);
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(8);
+            doc.setTextColor(120, 135, 128);
+            doc.text("Page " + i + " of " + pages, W / 2, 822, {align: "center"});
+        }
+
+        const stamp = new Date().toISOString().slice(0, 10);
+        const slug = (r.range.label || "all").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+        doc.save("classroom-usage-report-" + slug + "-" + stamp + ".pdf");
+        adminToast("PDF saved.");
+    } catch (err) {
+        adminToast("Could not create the PDF: " + err.message, true);
+    }
+}
+
+A("savePdfReport").onclick = saveReportPdf;
 
 A("printReport").onclick = () => {
     adminNavigate("reports");
@@ -2329,6 +2582,7 @@ A("printReport").onclick = () => {
 
 (function() {
     A("adminCalendarDate").value = localToday();
+    DRAFT.apply();   // put back what was typed / chosen before the refresh
 
     const savedEmail = localStorage.getItem("admin_email");
     if (savedEmail) A("adminEmail").value = savedEmail;
