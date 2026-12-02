@@ -365,9 +365,14 @@
             <h1>Classroom Usage Reports</h1>
             <p>A plain summary of how the classrooms were booked. Choose a period to narrow it down.</p>
         </div>
-        <button class="admin-btn" id="printReport">
-            <i data-lucide="printer"></i> Print Report
-        </button>
+        <div class="report-actions">
+            <button class="admin-btn" id="savePdfReport">
+                <i data-lucide="file-down"></i> Save PDF
+            </button>
+            <button class="admin-btn" id="printReport">
+                <i data-lucide="printer"></i> Print Report
+            </button>
+        </div>
     </div>
 
     <div class="admin-filters report-filters">
@@ -536,6 +541,9 @@
 
 <div id="adminToast" class="admin-toast hidden"></div>
 
+<!-- PDF maker: builds a real .pdf file, so saving works on phones, tablets and computers -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
 <script src="admin.js"></script>
 <script>
 /* Show / hide password button for every password field.
