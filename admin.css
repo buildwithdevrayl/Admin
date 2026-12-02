@@ -927,3 +927,7 @@ tr.group-row td span {
     font-weight: 600;
     color: var(--muted);
 }
+
+/* report buttons: stay side by side, wrap on small screens */
+.report-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@media print { .report-actions { display: none !important; } }
